@@ -771,6 +771,26 @@ class SnowflakeApiConnection extends Connection
     }
 
     /**
+     * A copy of this connection whose statements carry a statement timeout and/or query tag.
+     *
+     * Use it in place of `ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS` / `QUERY_TAG`, which
+     * last only for their own SQL API request: see
+     * {@see SnowflakeService::withStatementOptions()}. Run the statements, and build the
+     * queries, on the returned connection; this one is left unchanged, so there is nothing to
+     * unset afterwards. The copy shares this connection's query grammar, which only reads the
+     * table prefix and quoting rules, both the same for the two.
+     *
+     * @throws \InvalidArgumentException For a value the SQL API would refuse or read differently
+     */
+    public function withStatementOptions(?int $timeoutSeconds = null, ?string $queryTag = null): static
+    {
+        $connection = clone $this;
+        $connection->snowflakeService = $this->snowflakeService->withStatementOptions($timeoutSeconds, $queryTag);
+
+        return $connection;
+    }
+
+    /**
      * Release per-request transient state held by this connection.
      *
      * Forwards to {@see SnowflakeService::resetForLongRunningRequest()} (drops the

@@ -229,6 +229,35 @@ or may not have executed** — callers must treat it as a possible partial
 success (typically by re-checking state) and must never assume it is safe to
 blindly retry, since the statement's own fate is still unconfirmed.
 
+### Statement timeout and query tag
+
+Every SQL API request runs in a session of its own. `ALTER SESSION SET
+STATEMENT_TIMEOUT_IN_SECONDS = 60`, `ALTER SESSION SET QUERY_TAG = '...'` and
+`USE WAREHOUSE ...` sent as statements of their own succeed and change nothing
+for the statements after them. Carry the timeout and tag on the requests
+instead:
+
+```php
+$snowflake = DB::connection('snowflake_api')->withStatementOptions(
+    timeoutSeconds: 60,
+    queryTag: 'ratings_freshness_probe',
+);
+
+$rows = $snowflake->select('SELECT ...');
+$count = $snowflake->table('ORDERS')->count();
+```
+
+`withStatementOptions()` returns a copy of the connection and leaves the
+original unchanged, so there is nothing to unset afterwards. Each request sends
+the timeout as the SQL API's `timeout` field and the tag as its `QUERY_TAG`
+parameter. Snowflake cancels a statement that runs past its timeout and answers
+HTTP 408 (code `000630`). The client keeps polling up to 30 seconds past the
+statement timeout, or its own configured `timeout` if that is later, so
+Snowflake's error arrives before the client's own cancel. The timeout must be
+1–604,800 seconds (the SQL API reads 0 as the 7-day maximum) and the tag 1–2,000
+characters. On `affectingStatement()`/`dmlStatement()` a timeout cancel is an
+unknown outcome, like the client's own cancel.
+
 ### Statements that wait at the same time
 
 A read that needs several independent queries can let their Snowflake time overlap:

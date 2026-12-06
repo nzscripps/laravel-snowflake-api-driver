@@ -76,6 +76,30 @@ class SnowflakeService
     private const SQL_API_RATE_LIMIT_INITIAL_DELAY_MS = 2000;
 
     /**
+     * The SQL API's largest request `timeout`; it reads 0 as this value, never as "no limit".
+     */
+    private const MAX_STATEMENT_TIMEOUT_SECONDS = 604800;
+
+    private const MAX_QUERY_TAG_LENGTH = 2000;
+
+    /**
+     * How long the client keeps polling past a statement timeout, so that Snowflake's own
+     * timeout error (HTTP 408, code 000630) arrives before the client gives up and cancels.
+     */
+    private const STATEMENT_TIMEOUT_CLIENT_GRACE_SECONDS = 30;
+
+    /**
+     * Sent as the request's `timeout`: Snowflake cancels the statement server-side after it.
+     * Null leaves the account/user STATEMENT_TIMEOUT_IN_SECONDS in force.
+     */
+    private ?int $statementTimeoutSeconds = null;
+
+    /**
+     * Sent as the request's QUERY_TAG parameter.
+     */
+    private ?string $queryTag = null;
+
+    /**
      * Thread-safe token provider
      *
      * @var ThreadSafeTokenProvider
@@ -230,6 +254,49 @@ class SnowflakeService
         $this->httpClientCreatedAt = 0;
 
         $this->debugLog('SnowflakeService: HTTP client reset for long-running worker');
+    }
+
+    /**
+     * A copy of this service whose statements carry a statement timeout and/or query tag.
+     *
+     * Every SQL API request runs in a session of its own, so `ALTER SESSION SET
+     * STATEMENT_TIMEOUT_IN_SECONDS`, `ALTER SESSION SET QUERY_TAG` or `USE WAREHOUSE` sent as
+     * a separate statement changes nothing for the statements after it. These options are
+     * sent on every request the copy makes instead. This service is left unchanged, so the
+     * copy can be used beside it, including under {@see ConcurrentStatements::run()}.
+     *
+     * An option left null keeps the value this service already carries.
+     *
+     * @param  int|null  $timeoutSeconds  1..604800; Snowflake cancels the statement after it
+     *                                    (HTTP 408, code 000630). The client keeps polling up
+     *                                    to 30 s past it, or its own configured timeout if later.
+     * @param  string|null  $queryTag  1..2000 characters, recorded in QUERY_HISTORY.QUERY_TAG
+     *
+     * @throws \InvalidArgumentException For a value the SQL API would refuse or read differently
+     */
+    public function withStatementOptions(?int $timeoutSeconds = null, ?string $queryTag = null): static
+    {
+        if ($timeoutSeconds !== null && ($timeoutSeconds < 1 || $timeoutSeconds > self::MAX_STATEMENT_TIMEOUT_SECONDS)) {
+            throw new \InvalidArgumentException(sprintf(
+                'A statement timeout must be between 1 and %d seconds, %d given.',
+                self::MAX_STATEMENT_TIMEOUT_SECONDS,
+                $timeoutSeconds
+            ));
+        }
+
+        if ($queryTag !== null && ($queryTag === '' || strlen($queryTag) > self::MAX_QUERY_TAG_LENGTH)) {
+            throw new \InvalidArgumentException(sprintf(
+                'A query tag must be between 1 and %d characters, %d given.',
+                self::MAX_QUERY_TAG_LENGTH,
+                strlen($queryTag)
+            ));
+        }
+
+        $copy = clone $this;
+        $copy->statementTimeoutSeconds = $timeoutSeconds ?? $this->statementTimeoutSeconds;
+        $copy->queryTag = $queryTag ?? $this->queryTag;
+
+        return $copy;
     }
 
     /**
@@ -405,12 +472,17 @@ class SnowflakeService
      * means the request's fate is unknown: it may have reached Snowflake and
      * executed before the failure occurred, so it is never safe to assume
      * "nothing ran".
+     *
+     * 408 is the exception: Snowflake cancelled a statement that had already
+     * started, on a statement timeout ({@see withStatementOptions()}) or a
+     * warehouse timeout (code 000630). Like the client's own cancel, that can
+     * race the statement's commit, so it is an unknown outcome too.
      */
     private function refusedBeforeExecution(Throwable $e): bool
     {
         $code = (int) $e->getCode();
 
-        return $code >= 400 && $code < 500;
+        return $code >= 400 && $code < 500 && $code !== 408;
     }
 
     private function executeQueryResult(string $query): Result
@@ -436,11 +508,15 @@ class SnowflakeService
             'id' => $result->getId(),
         ]);
 
+        $clientTimeout = $this->statementTimeoutSeconds === null
+            ? $this->config->getTimeout()
+            : max($this->config->getTimeout(), $this->statementTimeoutSeconds + self::STATEMENT_TIMEOUT_CLIENT_GRACE_SECONDS);
+
         $startTime = time();
         while (! $result->isExecuted()) {
             $timeElapsed = time() - $startTime;
 
-            if ($timeElapsed >= $this->config->getTimeout()) {
+            if ($timeElapsed >= $clientTimeout) {
                 $this->cancelStatement($statementId);
 
                 return new Result($this);
@@ -617,6 +693,15 @@ class SnowflakeService
                     'TIMESTAMP_TZ_OUTPUT_FORMAT' => 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM',
                 ],
             ];
+
+            // Per request, because no session outlives one: see withStatementOptions().
+            if ($this->statementTimeoutSeconds !== null) {
+                $data['timeout'] = $this->statementTimeoutSeconds;
+            }
+
+            if ($this->queryTag !== null) {
+                $data['parameters']['QUERY_TAG'] = $this->queryTag;
+            }
 
             $content = $this->makeRequest('POST', $url, [
                 'json' => $data,
