@@ -786,6 +786,10 @@ class SnowflakeApiConnection extends Connection
     {
         $connection = clone $this;
         $connection->snowflakeService = $this->snowflakeService->withStatementOptions($timeoutSeconds, $queryTag);
+        // Connection::__clone() installs fresh default grammars, which would drop an
+        // override such as QueryGrammar::setQuoteIdentifiers(); keep this connection's.
+        $connection->queryGrammar = $this->queryGrammar;
+        $connection->schemaGrammar = $this->schemaGrammar;
 
         return $connection;
     }

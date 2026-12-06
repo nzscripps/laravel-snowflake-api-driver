@@ -174,6 +174,23 @@ class SnowflakeServiceStatementOptionsTest extends TestCase
         $this->assertArrayNotHasKey('timeout', $this->postedBodies[1]);
     }
 
+    public function test_a_connection_with_options_keeps_the_grammar_settings_of_its_original(): void
+    {
+        $connection = (new ReflectionClass(SnowflakeApiConnection::class))->newInstanceWithoutConstructor();
+        $grammar = new QueryGrammar($connection);
+        $grammar->setQuoteIdentifiers(true);
+        $connection->setQueryGrammar($grammar);
+        $this->setPrivateProperty($connection, 'snowflakeService', $this->service([]));
+
+        $scoped = $connection->withStatementOptions(timeoutSeconds: 60);
+
+        $this->assertSame($grammar, $scoped->getQueryGrammar());
+        $this->assertSame(
+            $connection->query()->from('orders')->select('id')->toSql(),
+            $scoped->query()->from('orders')->select('id')->toSql(),
+        );
+    }
+
     /**
      * @param  array<int, MockResponse>  $pollResponses  answered in order to each GET
      */
